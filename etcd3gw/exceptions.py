@@ -39,3 +39,11 @@ class PreconditionFailedError(Etcd3Exception):
 
 class ApiVersionDiscoveryFailedError(Etcd3Exception):
     pass
+
+
+class AuthenticationFailedError(Etcd3Exception):
+    pass
+
+
+class InvalidAuthTokenError(Etcd3Exception):
+    pass

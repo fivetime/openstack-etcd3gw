@@ -435,3 +435,18 @@ class Member(TypedDict):
     peerURLs: NotRequired[list[str]]
     clientURLs: NotRequired[list[str]]
     isLearner: NotRequired[bool]
+
+
+# Auth API
+
+
+class AuthenticateResponse(TypedDict):
+    """Response from authenticating with a user name and password.
+
+    See ``AuthenticateResponse`` in
+    https://github.com/etcd-io/etcd/blob/main/api/etcdserverpb/rpc.proto
+    for the canonical proto definition.
+    """
+
+    header: Required[dict[str, object]]
+    token: Required[str]

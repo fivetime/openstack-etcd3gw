@@ -38,3 +38,20 @@ Basic usage example::
     for event in watcher: # blocks until event comes, cancel via watch_cancel()
         print(event)
         # modify event: {'kv': {'mod_revision': '8', 'version': '3', 'value': 'NEW_VAL', 'create_revision': '2', 'key': 'KEY', 'lease': '7587847878767953426'}}
+
+
+Authentication
+--------------
+
+If etcd has authentication enabled, pass a user name and password::
+
+    client = Etcd3Client(host='localhost', port=2379,
+                         username='alice', password='secret')
+
+The client requests an auth token before its first request and requests a
+new one when etcd rejects the token as invalid or expired. A watch that is
+already running keeps working after its token expires.
+
+``etcd3gw.exceptions.AuthenticationFailedError`` is raised when etcd does not
+accept the credentials, including when authentication is not enabled on the
+server.

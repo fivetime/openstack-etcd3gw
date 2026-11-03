@@ -12,14 +12,17 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+import itertools
 import json
 import socket
 from typing import Any, Literal, TYPE_CHECKING, TypedDict, cast
 import warnings
 
 import requests
+import requests.auth
 
+from etcd3gw import exceptions
 from etcd3gw.types import Event
 from etcd3gw.types import WatchCreateRequest
 from etcd3gw.types import WatchRequest
@@ -28,6 +31,7 @@ from etcd3gw.utils import _decode
 from etcd3gw.utils import _encode
 from etcd3gw.utils import _get_threadpool_executor
 from etcd3gw.utils import _post
+from etcd3gw.utils import _retry_on_auth_failure
 
 if TYPE_CHECKING:
     from etcd3gw import client as _client_module
@@ -40,10 +44,10 @@ class _WatchStreamChunk(TypedDict):
 
 
 def _watch(
-    resp: requests.Response,
+    chunks: Iterator[bytes],
     callback: Callable[[Event], None],
 ) -> None:
-    for line in resp.iter_content(chunk_size=None, decode_unicode=False):
+    for line in chunks:
         decoded_line = line.decode('utf-8')
         # Skip a possible empty line (only "\n")
         # https://bugs.launchpad.net/python-etcd3gw/+bug/2072492
@@ -62,6 +66,57 @@ def _watch(
                 if 'value' in event['kv']:
                     event['kv']['value'] = _decode(event['kv']['value'])
                 callback(event)
+
+
+def _token_rejected(chunk: bytes) -> bool:
+    """Whether a watch stream chunk reports a rejected auth token.
+
+    etcd answers a watch created with an invalid or expired token with a
+    successful response whose first message cancels the watch.
+    """
+    try:
+        result = json.loads(chunk.decode('utf-8'))['result']
+    except (ValueError, KeyError, TypeError):
+        return False
+    if not isinstance(result, dict):
+        return False
+    return bool(result.get('canceled')) and 'Unauthenticated' in result.get(
+        'cancel_reason', ''
+    )
+
+
+@_retry_on_auth_failure
+def _create(
+    client: _client_module.Etcd3Client,
+    create_request: WatchRequest,
+    *,
+    auth: requests.auth.AuthBase | None = None,
+) -> tuple[requests.Response, Iterator[bytes]]:
+    """Create a watch: the response and its stream of chunks
+
+    With an auth token, the stream's first message is read here: etcd
+    accepts a watch created with an invalid or expired token and cancels
+    it in that message, and InvalidAuthTokenError lets the token be
+    replaced rather than leaving a watch that never sees events.
+    """
+    response = _post(
+        client.session,
+        client.get_url('/watch'),
+        json=create_request,
+        auth=auth,
+        stream=True,
+    )
+    chunks = response.iter_content(chunk_size=None, decode_unicode=False)
+    if auth is None:
+        return response, chunks
+
+    first = next((c for c in chunks if c.strip()), b'')
+    if _token_rejected(first):
+        response.close()
+        raise exceptions.InvalidAuthTokenError(
+            first.decode('utf-8', 'replace'), 'watch canceled'
+        )
+    return response, itertools.chain([first], chunks)
 
 
 class Watcher:
@@ -129,16 +184,11 @@ class Watcher:
             )
 
         create_request: WatchRequest = {"create_request": create_watch}
-        self._response = _post(
-            client.session,
-            client.get_url('/watch'),
-            json=create_request,
-            stream=True,
-        )
+        self._response, chunks = _create(client, create_request)
 
         clazz = _get_threadpool_executor()
         self._executor = clazz(max_workers=2)
-        self._executor.submit(_watch, self._response, callback)
+        self._executor.submit(_watch, chunks, callback)
 
     def stop(self) -> None:
         try:

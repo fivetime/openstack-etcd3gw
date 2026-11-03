@@ -11,16 +11,23 @@
 #    under the License.
 
 import base64
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+import functools
 import sys
 import types
-from typing import cast, TypeAlias
+from typing import Any, cast, TYPE_CHECKING, TypeAlias, TypeVar
 
 import futurist
 import requests
+import requests.auth
 
 from etcd3gw import exceptions
 from etcd3gw.types import JSONValue
+
+if TYPE_CHECKING:
+    from etcd3gw.client import Etcd3Client
+
+_T = TypeVar('_T')
 
 bytes_types = (bytes, bytearray)
 
@@ -30,6 +37,7 @@ _EXCEPTIONS_BY_CODE: dict[int | None, type[exceptions.Etcd3Exception]] = {
     requests.codes['request_timeout']: exceptions.ConnectionTimeoutError,
     requests.codes['gateway_timeout']: exceptions.ConnectionTimeoutError,
     requests.codes['precondition_failed']: exceptions.PreconditionFailedError,
+    requests.codes['unauthorized']: exceptions.InvalidAuthTokenError,
 }
 
 
@@ -117,6 +125,7 @@ def _post(
     *,
     json: Mapping[str, object] | None = None,
     data: str | bytes | None = None,
+    auth: requests.auth.AuthBase | None = None,
     timeout: float | None = None,
     stream: bool = False,
 ) -> requests.Response:
@@ -130,6 +139,7 @@ def _post(
             data=data,
             json=cast(JSONValue, json),
             timeout=timeout,
+            auth=auth,
             stream=stream,
         )
     except requests.exceptions.Timeout as ex:
@@ -144,3 +154,41 @@ def _post(
         raise exceptions.Etcd3Exception(resp.text, resp.reason)
 
     return resp
+
+
+class _TokenAuth(requests.auth.AuthBase):
+    """Attach an etcd auth token to a request."""
+
+    def __init__(self, token: str) -> None:
+        self.token = token
+
+    def __call__(
+        self, r: requests.PreparedRequest
+    ) -> requests.PreparedRequest:
+        r.headers['Authorization'] = self.token
+        return r
+
+
+def _retry_on_auth_failure(func: Callable[..., _T]) -> Callable[..., _T]:
+    """Send the client's auth token, replacing it once if etcd rejects it
+
+    The decorated function takes the client as its first argument and
+    passes the ``auth`` keyword argument it is given on to requests (None
+    if the client has no credentials). If it raises InvalidAuthTokenError
+    for a token, a new token is requested and it is called once more.
+    """
+
+    @functools.wraps(func)
+    def wrapper(client: 'Etcd3Client', *args: Any, **kwargs: Any) -> _T:
+        token = client._get_token()
+        auth = _TokenAuth(token) if token is not None else None
+        try:
+            return func(client, *args, auth=auth, **kwargs)
+        except exceptions.InvalidAuthTokenError:
+            if token is None:
+                raise
+            token = client._get_token(rejected_token=token)
+            assert token is not None
+            return func(client, *args, auth=_TokenAuth(token), **kwargs)
+
+    return wrapper

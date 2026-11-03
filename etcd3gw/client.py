@@ -22,10 +22,12 @@ import uuid
 import warnings
 
 import requests
+import requests.auth
 
 from etcd3gw import exceptions
 from etcd3gw.lease import Lease
 from etcd3gw.lock import Lock
+from etcd3gw.types import AuthenticateResponse
 from etcd3gw.types import DeleteRangeRequest
 from etcd3gw.types import Event
 from etcd3gw.types import KeyValue
@@ -43,6 +45,7 @@ from etcd3gw.utils import _encode
 from etcd3gw.utils import _EXCEPTIONS_BY_CODE
 from etcd3gw.utils import _increment_last_byte
 from etcd3gw.utils import _post
+from etcd3gw.utils import _retry_on_auth_failure
 from etcd3gw.utils import DEFAULT_TIMEOUT
 from etcd3gw import watch
 
@@ -50,6 +53,29 @@ _SORT_ORDER = ['none', 'ascend', 'descend']
 _SORT_TARGET = ['key', 'version', 'create', 'mod', 'value']
 
 DEFAULT_API_PATH: str | None = os.getenv('ETCD3GW_API_PATH')
+
+# Messages etcd sends from /auth/authenticate when it does not accept the
+# credentials. A malformed request gets the same gRPC code and HTTP status as
+# a bad user name or password, so only the message tells them apart. See
+# ErrGRPCAuthFailed and ErrGRPCAuthNotEnabled in api/v3rpc/rpctypes/error.go
+# (HTTP 400), and ErrNoPasswordUser in server/auth/store.go, which has no
+# gRPC mapping and is sent as HTTP 500.
+_AUTH_FAILED_MESSAGES = (
+    'etcdserver: authentication failed, invalid user ID or password',
+    'etcdserver: authentication is not enabled',
+    'auth: authentication failed, password was given for no password user',
+)
+
+
+def _is_auth_failure(ex: exceptions.Etcd3Exception) -> bool:
+    """Whether etcd refused the credentials sent to /auth/authenticate"""
+    try:
+        body = json.loads(ex.detail_text or '')
+    except ValueError:
+        return False
+    return (
+        isinstance(body, dict) and body.get('message') in _AUTH_FAILED_MESSAGES
+    )
 
 
 class Etcd3Client:
@@ -64,6 +90,8 @@ class Etcd3Client:
         timeout: float | None = None,
         api_path: str | None = DEFAULT_API_PATH,
         session: requests.Session | None = None,
+        username: str | None = None,
+        password: str | None = None,
     ) -> None:
         """Construct an client to talk to etcd3's grpc-gateway's /v3 HTTP API
 
@@ -77,7 +105,12 @@ class Etcd3Client:
         :param api_path: API path (default to auto-discovery)
         :param session: optional preconfigured request.session object.
                         If not provided new session will be created
+        :param username: user name for etcd authentication
+        :param password: password for etcd authentication
         """
+        if (username is None) != (password is None):
+            raise ValueError('username and password must be given together')
+
         self.host = host
         self.port = port
         self.protocol = protocol
@@ -93,6 +126,11 @@ class Etcd3Client:
 
         self.timeout = timeout
         self._api_path: str | None = api_path
+
+        self._username = username
+        self._password = password
+        self._token: str | None = None
+        self._auth_lock = threading.Lock()
 
     @property
     def api_path(self) -> str:
@@ -158,6 +196,41 @@ class Etcd3Client:
         """
         return self.base_url + self.api_path + path.lstrip("/")
 
+    def _get_token(self, rejected_token: str | None = None) -> str | None:
+        """Return the auth token, requesting a new one when needed
+
+        Tokens are requested lazily on the first request and replaced when
+        etcd rejects them, so callers normally do not need this.
+
+        :param rejected_token: a token etcd has just rejected. If another
+            thread has already replaced it, the newer token is returned
+            without authenticating again.
+        :return: auth token, or None if the client has no credentials
+        """
+        if self._username is None:
+            return None
+
+        with self._auth_lock:
+            if self._token is not None and self._token != rejected_token:
+                return self._token
+            self._token = None
+            try:
+                response = _post(
+                    self.session,
+                    self.get_url('/auth/authenticate'),
+                    json={'name': self._username, 'password': self._password},
+                    timeout=self.timeout,
+                )
+                result = cast(AuthenticateResponse, response.json())
+            except exceptions.Etcd3Exception as ex:
+                if not _is_auth_failure(ex):
+                    raise
+                raise exceptions.AuthenticationFailedError(
+                    ex.detail_text, *ex.args
+                ) from ex
+            self._token = result['token']
+            return self._token
+
     # TODO(stephenfin): Use Mapping[str, JSONValue] | None with closed request
     # TypedDicts and remove the cast below once
     # https://github.com/python/mypy/issues/22512 is fixed.
@@ -170,6 +243,10 @@ class Etcd3Client:
         **kwargs: Never,
     ) -> dict[str, object]:
         """helper method for HTTP POST
+
+        If the client has credentials, the request carries an auth token.
+        When etcd rejects the token as invalid or expired, a new one is
+        requested and the request is sent once more.
 
         :param url:
         :param json: JSON request body
@@ -186,8 +263,24 @@ class Etcd3Client:
                 stacklevel=2,
             )
 
+        return self._post(url, json=json, data=data)
+
+    @_retry_on_auth_failure
+    def _post(
+        self,
+        url: str,
+        *,
+        json: Mapping[str, object] | None = None,
+        data: str | bytes | None = None,
+        auth: requests.auth.AuthBase | None = None,
+    ) -> dict[str, object]:
         resp = _post(
-            self.session, url, json=json, data=data, timeout=self.timeout
+            self.session,
+            url,
+            json=json,
+            data=data,
+            auth=auth,
+            timeout=self.timeout,
         )
         return cast(dict[str, object], resp.json())
 
@@ -827,6 +920,8 @@ def client(
     protocol: str = "http",
     api_path: str | None = DEFAULT_API_PATH,
     session: requests.Session | None = None,
+    username: str | None = None,
+    password: str | None = None,
 ) -> Etcd3Client:
     """Return an instance of an Etcd3Client."""
     return Etcd3Client(
@@ -839,4 +934,6 @@ def client(
         api_path=api_path,
         protocol=protocol,
         session=session,
+        username=username,
+        password=password,
     )
