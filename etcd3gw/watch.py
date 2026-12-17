@@ -21,13 +21,13 @@ import warnings
 import requests
 
 from etcd3gw.types import Event
-from etcd3gw.types import JSONValue
 from etcd3gw.types import WatchCreateRequest
 from etcd3gw.types import WatchRequest
 from etcd3gw.types import WatchResponse
 from etcd3gw.utils import _decode
 from etcd3gw.utils import _encode
 from etcd3gw.utils import _get_threadpool_executor
+from etcd3gw.utils import _post
 
 if TYPE_CHECKING:
     from etcd3gw import client as _client_module
@@ -129,9 +129,10 @@ class Watcher:
             )
 
         create_request: WatchRequest = {"create_request": create_watch}
-        self._response = client.session.post(
+        self._response = _post(
+            client.session,
             client.get_url('/watch'),
-            json=cast(JSONValue, create_request),
+            json=create_request,
             stream=True,
         )
 

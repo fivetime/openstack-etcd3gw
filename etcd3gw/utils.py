@@ -11,13 +11,26 @@
 #    under the License.
 
 import base64
+from collections.abc import Mapping
 import sys
 import types
-from typing import TypeAlias
+from typing import cast, TypeAlias
 
 import futurist
+import requests
+
+from etcd3gw import exceptions
+from etcd3gw.types import JSONValue
 
 bytes_types = (bytes, bytearray)
+
+_EXCEPTIONS_BY_CODE: dict[int | None, type[exceptions.Etcd3Exception]] = {
+    requests.codes['internal_server_error']: exceptions.InternalServerError,
+    requests.codes['service_unavailable']: exceptions.ConnectionFailedError,
+    requests.codes['request_timeout']: exceptions.ConnectionTimeoutError,
+    requests.codes['gateway_timeout']: exceptions.ConnectionTimeoutError,
+    requests.codes['precondition_failed']: exceptions.PreconditionFailedError,
+}
 
 
 def _encode(data: str | bytes | bytearray) -> str:
@@ -96,3 +109,38 @@ def _get_threadpool_executor() -> type[Executor]:
         return futurist.GreenThreadPoolExecutor
 
     return futurist.ThreadPoolExecutor
+
+
+def _post(
+    session: requests.Session,
+    url: str,
+    *,
+    json: Mapping[str, object] | None = None,
+    data: str | bytes | None = None,
+    timeout: float | None = None,
+    stream: bool = False,
+) -> requests.Response:
+    """HTTP POST, raising etcd3gw exceptions for failed requests
+
+    :return: the response, which has a 200 status
+    """
+    try:
+        resp = session.post(
+            url,
+            data=data,
+            json=cast(JSONValue, json),
+            timeout=timeout,
+            stream=stream,
+        )
+    except requests.exceptions.Timeout as ex:
+        raise exceptions.ConnectionTimeoutError(str(ex))
+    except requests.exceptions.ConnectionError as ex:
+        raise exceptions.ConnectionFailedError(str(ex))
+
+    if resp.status_code in _EXCEPTIONS_BY_CODE:
+        raise _EXCEPTIONS_BY_CODE[resp.status_code](resp.text, resp.reason)
+
+    if resp.status_code != requests.codes['ok']:
+        raise exceptions.Etcd3Exception(resp.text, resp.reason)
+
+    return resp

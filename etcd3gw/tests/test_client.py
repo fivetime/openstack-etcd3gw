@@ -10,12 +10,14 @@
 # License for the specific language governing permissions and limitations
 # under the License.
 
+import json
 import requests.exceptions
 from unittest import mock
 
 from etcd3gw.client import Etcd3Client
 from etcd3gw import exceptions as exc
 from etcd3gw.tests import base
+from etcd3gw.watch import Watcher
 
 
 class TestEtcd3Gateway(base.TestCase):
@@ -150,6 +152,7 @@ class TestEtcd3Gateway(base.TestCase):
             data=None,
             json={'TTL': 5},
             timeout=None,
+            stream=False,
         )
 
     def test_client_post_deprecated_args(self):
@@ -166,7 +169,8 @@ class TestEtcd3Gateway(base.TestCase):
                 client.post(url, ignored=True, json={})  # type: ignore[arg-type]
 
         self.assertEqual(
-            [mock.call(url, data=None, json={}, timeout=None)] * 2,
+            [mock.call(url, data=None, json={}, timeout=None, stream=False)]
+            * 2,
             mock_post.call_args_list,
         )
 
@@ -186,6 +190,7 @@ class TestEtcd3Gateway(base.TestCase):
                         data=None,
                         json={},
                         timeout=None,
+                        stream=False,
                     )
                 ]
             )
@@ -206,6 +211,7 @@ class TestEtcd3Gateway(base.TestCase):
                         data=None,
                         json={},
                         timeout=60,
+                        stream=False,
                     )
                 ]
             )
@@ -222,6 +228,7 @@ class TestEtcd3Gateway(base.TestCase):
                         data=None,
                         json={},
                         timeout=60,
+                        stream=False,
                     )
                 ]
             )
@@ -240,6 +247,7 @@ class TestEtcd3Gateway(base.TestCase):
                         data=None,
                         json={},
                         timeout=None,
+                        stream=False,
                     )
                 ]
             )
@@ -314,4 +322,50 @@ class TestEtcd3Gateway(base.TestCase):
         self.assertEqual(
             http_adapter.poolmanager.connection_pool_kw['maxsize'],  # type: ignore[attr-defined]
             20,
+        )
+
+
+def _response(status_code=200, body=None, reason="OK"):
+    response = mock.Mock()
+    response.status_code = status_code
+    response.reason = reason
+    response.json.return_value = body if body is not None else {}
+    response.text = json.dumps(body if body is not None else {})
+    return response
+
+
+class TestWatch(base.TestCase):
+    def test_watch_http_error(self):
+        client = Etcd3Client(host="127.0.0.1", api_path='/v3/')
+        with mock.patch.object(client, "session") as mock_session:
+            mock_session.post.return_value = _response(
+                500, reason='Internal Server Error'
+            )
+            self.assertRaises(
+                exc.InternalServerError,
+                Watcher,
+                client,
+                'foo',
+                lambda e: None,
+            )
+
+    def test_watch_connection_error(self):
+        client = Etcd3Client(host="127.0.0.1", api_path='/v3/')
+        with mock.patch.object(client, "session") as mock_session:
+            mock_session.post.side_effect = (
+                requests.exceptions.ConnectionError()
+            )
+            self.assertRaises(
+                exc.ConnectionFailedError,
+                Watcher,
+                client,
+                'foo',
+                lambda e: None,
+            )
+        mock_session.post.assert_called_once_with(
+            'http://127.0.0.1:2379/v3/watch',
+            data=None,
+            json={'create_request': {'key': 'Zm9v'}},
+            timeout=None,
+            stream=True,
         )

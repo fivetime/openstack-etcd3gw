@@ -28,7 +28,6 @@ from etcd3gw.lease import Lease
 from etcd3gw.lock import Lock
 from etcd3gw.types import DeleteRangeRequest
 from etcd3gw.types import Event
-from etcd3gw.types import JSONValue
 from etcd3gw.types import KeyValue
 from etcd3gw.types import LeaseGrantRequest
 from etcd3gw.types import LeaseGrantResponse
@@ -41,20 +40,14 @@ from etcd3gw.types import TxnRequest
 from etcd3gw.types import TxnResponse
 from etcd3gw.utils import _decode
 from etcd3gw.utils import _encode
+from etcd3gw.utils import _EXCEPTIONS_BY_CODE
 from etcd3gw.utils import _increment_last_byte
+from etcd3gw.utils import _post
 from etcd3gw.utils import DEFAULT_TIMEOUT
 from etcd3gw import watch
 
 _SORT_ORDER = ['none', 'ascend', 'descend']
 _SORT_TARGET = ['key', 'version', 'create', 'mod', 'value']
-
-_EXCEPTIONS_BY_CODE: dict[int | None, type[exceptions.Etcd3Exception]] = {
-    requests.codes['internal_server_error']: exceptions.InternalServerError,
-    requests.codes['service_unavailable']: exceptions.ConnectionFailedError,
-    requests.codes['request_timeout']: exceptions.ConnectionTimeoutError,
-    requests.codes['gateway_timeout']: exceptions.ConnectionTimeoutError,
-    requests.codes['precondition_failed']: exceptions.PreconditionFailedError,
-}
 
 DEFAULT_API_PATH: str | None = os.getenv('ETCD3GW_API_PATH')
 
@@ -193,24 +186,9 @@ class Etcd3Client:
                 stacklevel=2,
             )
 
-        try:
-            resp = self.session.post(
-                url,
-                data=data,
-                json=cast(JSONValue, json),
-                timeout=self.timeout,
-            )
-        except requests.exceptions.Timeout as ex:
-            raise exceptions.ConnectionTimeoutError(str(ex))
-        except requests.exceptions.ConnectionError as ex:
-            raise exceptions.ConnectionFailedError(str(ex))
-
-        if resp.status_code in _EXCEPTIONS_BY_CODE:
-            raise _EXCEPTIONS_BY_CODE[resp.status_code](resp.text, resp.reason)
-
-        if resp.status_code != requests.codes['ok']:
-            raise exceptions.Etcd3Exception(resp.text, resp.reason)
-
+        resp = _post(
+            self.session, url, json=json, data=data, timeout=self.timeout
+        )
         return cast(dict[str, object], resp.json())
 
     def status(self) -> StatusResponse:

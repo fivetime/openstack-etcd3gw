@@ -486,6 +486,7 @@ class TestEtcd3Gateway(base.TestCase):
 
         mocked_response = requests.Response()
         mocked_response.connection = mock.Mock()
+        mocked_response.status_code = 200
         mock_post.return_value = mocked_response
 
         try:

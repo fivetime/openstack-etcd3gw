@@ -1,0 +1,8 @@
+---
+upgrade:
+  - |
+    Creating a watch now raises the same exceptions as other requests:
+    ``ConnectionFailedError`` or ``ConnectionTimeoutError`` when etcd
+    cannot be reached, and an ``Etcd3Exception`` subclass for an HTTP error
+    status. Previously the ``requests`` exceptions were raised and HTTP
+    errors were not checked.
