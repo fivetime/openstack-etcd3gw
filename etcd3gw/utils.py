@@ -13,6 +13,7 @@
 import base64
 from collections.abc import Callable, Mapping
 import functools
+import json
 import sys
 import types
 from typing import Any, cast, TYPE_CHECKING, TypeAlias, TypeVar
@@ -39,6 +40,31 @@ _EXCEPTIONS_BY_CODE: dict[int | None, type[exceptions.Etcd3Exception]] = {
     requests.codes['precondition_failed']: exceptions.PreconditionFailedError,
     requests.codes['unauthorized']: exceptions.InvalidAuthTokenError,
 }
+
+
+# Messages of the errors etcd answers a request with when it has to be sent
+# again with a new auth token. Both come as HTTP 400 with gRPC code 3
+# (InvalidArgument), as a malformed request does, so only the message tells
+# them apart. See ErrGRPCUserEmpty and ErrGRPCAuthOldRevision in
+# api/v3rpc/rpctypes/error.go.
+#
+# A request without a token, sent to a server that has authentication enabled
+_USER_EMPTY = 'etcdserver: user name is empty'
+# A request with a JWT token issued before a user or role was changed
+_AUTH_OLD_REVISION = 'etcdserver: revision of auth store is old'
+
+
+def _error_message(ex: exceptions.Etcd3Exception) -> str | None:
+    """The message of the error etcd answered a request with, if any"""
+    try:
+        body = json.loads(ex.detail_text or '')
+    except ValueError:
+        return None
+    # Streaming calls such as /lease/keepalive wrap the error
+    if isinstance(body, dict) and isinstance(body.get('error'), dict):
+        body = body['error']
+    message = body.get('message') if isinstance(body, dict) else None
+    return message if isinstance(message, str) else None
 
 
 def _encode(data: str | bytes | bytearray) -> str:
@@ -174,9 +200,28 @@ def _retry_on_auth_failure(func: Callable[..., _T]) -> Callable[..., _T]:
 
     The decorated function takes the client as its first argument and
     passes the ``auth`` keyword argument it is given on to requests (None
-    if the client has no credentials). If it raises InvalidAuthTokenError
-    for a token, a new token is requested and it is called once more.
+    if the client has no credentials, or has them and authentication is
+    not enabled on the server). If etcd refuses the request because of
+    the token, a new token is requested and it is called once more. That
+    is the case when
+
+    * the token is invalid or has expired (InvalidAuthTokenError),
+    * the token was issued before a user or role was changed, or
+    * no token was sent because authentication was not enabled, and it
+      has been enabled since.
     """
+
+    def refused(
+        client: 'Etcd3Client',
+        ex: exceptions.Etcd3Exception,
+        token: str | None,
+    ) -> bool:
+        if isinstance(ex, exceptions.InvalidAuthTokenError):
+            return token is not None
+        message = _error_message(ex)
+        if message == _USER_EMPTY:
+            return token is None and client._username is not None
+        return message == _AUTH_OLD_REVISION and token is not None
 
     @functools.wraps(func)
     def wrapper(client: 'Etcd3Client', *args: Any, **kwargs: Any) -> _T:
@@ -184,11 +229,14 @@ def _retry_on_auth_failure(func: Callable[..., _T]) -> Callable[..., _T]:
         auth = _TokenAuth(token) if token is not None else None
         try:
             return func(client, *args, auth=auth, **kwargs)
-        except exceptions.InvalidAuthTokenError:
-            if token is None:
+        except exceptions.Etcd3Exception as ex:
+            if not refused(client, ex, token):
                 raise
-            token = client._get_token(rejected_token=token)
-            assert token is not None
-            return func(client, *args, auth=_TokenAuth(token), **kwargs)
+            new_token = client._get_token(rejected_token=token, refused=True)
+            if new_token == token:
+                # Nothing a second attempt would send differently
+                raise
+        auth = _TokenAuth(new_token) if new_token is not None else None
+        return func(client, *args, auth=auth, **kwargs)
 
     return wrapper

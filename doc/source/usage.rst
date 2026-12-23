@@ -53,5 +53,10 @@ new one when etcd rejects the token as invalid or expired. A watch that is
 already running keeps working after its token expires.
 
 ``etcd3gw.exceptions.AuthenticationFailedError`` is raised when etcd does not
-accept the credentials, including when authentication is not enabled on the
-server.
+accept the credentials.
+
+If authentication is not enabled on the server, the client logs a warning and
+sends its requests without a token, as etcd's own client does. Credentials can
+therefore be given to the clients first and authentication enabled on the
+server afterwards: the client requests a token when etcd first refuses a
+request for the lack of one. Until then nothing checks the credentials.

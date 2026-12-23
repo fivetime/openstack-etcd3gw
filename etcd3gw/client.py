@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping
 import json
+import logging
 import os
 import queue
 import threading
@@ -42,12 +43,15 @@ from etcd3gw.types import TxnRequest
 from etcd3gw.types import TxnResponse
 from etcd3gw.utils import _decode
 from etcd3gw.utils import _encode
+from etcd3gw.utils import _error_message
 from etcd3gw.utils import _EXCEPTIONS_BY_CODE
 from etcd3gw.utils import _increment_last_byte
 from etcd3gw.utils import _post
 from etcd3gw.utils import _retry_on_auth_failure
 from etcd3gw.utils import DEFAULT_TIMEOUT
 from etcd3gw import watch
+
+LOG = logging.getLogger(__name__)
 
 _SORT_ORDER = ['none', 'ascend', 'descend']
 _SORT_TARGET = ['key', 'version', 'create', 'mod', 'value']
@@ -57,25 +61,23 @@ DEFAULT_API_PATH: str | None = os.getenv('ETCD3GW_API_PATH')
 # Messages etcd sends from /auth/authenticate when it does not accept the
 # credentials. A malformed request gets the same gRPC code and HTTP status as
 # a bad user name or password, so only the message tells them apart. See
-# ErrGRPCAuthFailed and ErrGRPCAuthNotEnabled in api/v3rpc/rpctypes/error.go
-# (HTTP 400), and ErrNoPasswordUser in server/auth/store.go, which has no
-# gRPC mapping and is sent as HTTP 500.
+# ErrGRPCAuthFailed in api/v3rpc/rpctypes/error.go (HTTP 400), and
+# ErrNoPasswordUser in server/auth/store.go, which has no gRPC mapping and is
+# sent as HTTP 500.
 _AUTH_FAILED_MESSAGES = (
     'etcdserver: authentication failed, invalid user ID or password',
-    'etcdserver: authentication is not enabled',
     'auth: authentication failed, password was given for no password user',
 )
+
+# The message etcd sends from /auth/authenticate while authentication is not
+# enabled (ErrGRPCAuthNotEnabled, HTTP 400). Such a server accepts requests
+# without a token, and ignores a token it is sent.
+_AUTH_NOT_ENABLED_MESSAGE = 'etcdserver: authentication is not enabled'
 
 
 def _is_auth_failure(ex: exceptions.Etcd3Exception) -> bool:
     """Whether etcd refused the credentials sent to /auth/authenticate"""
-    try:
-        body = json.loads(ex.detail_text or '')
-    except ValueError:
-        return False
-    return (
-        isinstance(body, dict) and body.get('message') in _AUTH_FAILED_MESSAGES
-    )
+    return _error_message(ex) in _AUTH_FAILED_MESSAGES
 
 
 class Etcd3Client:
@@ -130,6 +132,8 @@ class Etcd3Client:
         self._username = username
         self._password = password
         self._token: str | None = None
+        # Whether etcd has told us that authentication is not enabled
+        self._auth_not_enabled = False
         self._auth_lock = threading.Lock()
 
     @property
@@ -196,16 +200,29 @@ class Etcd3Client:
         """
         return self.base_url + self.api_path + path.lstrip("/")
 
-    def _get_token(self, rejected_token: str | None = None) -> str | None:
+    def _get_token(
+        self, rejected_token: str | None = None, *, refused: bool = False
+    ) -> str | None:
         """Return the auth token, requesting a new one when needed
 
         Tokens are requested lazily on the first request and replaced when
         etcd rejects them, so callers normally do not need this.
 
-        :param rejected_token: a token etcd has just rejected. If another
-            thread has already replaced it, the newer token is returned
-            without authenticating again.
-        :return: auth token, or None if the client has no credentials
+        If etcd answers that authentication is not enabled, there is no
+        token to get and requests are sent without one, as etcd's own
+        client does. This lets credentials be configured on the clients
+        before authentication is enabled on the server. No token is asked
+        for again until etcd refuses a request for the lack of one, which
+        it does once authentication has been enabled.
+
+        :param rejected_token: the token of a request etcd has just refused,
+            None if the request had no token. If another thread has already
+            replaced it, the newer token is returned without authenticating
+            again.
+        :param refused: whether etcd has just refused a request because of
+            ``rejected_token``
+        :return: auth token, or None if the client has no credentials or
+            authentication is not enabled on the server
         """
         if self._username is None:
             return None
@@ -213,6 +230,8 @@ class Etcd3Client:
         with self._auth_lock:
             if self._token is not None and self._token != rejected_token:
                 return self._token
+            if self._auth_not_enabled and not refused:
+                return None
             self._token = None
             try:
                 response = _post(
@@ -223,11 +242,22 @@ class Etcd3Client:
                 )
                 result = cast(AuthenticateResponse, response.json())
             except exceptions.Etcd3Exception as ex:
+                if _error_message(ex) == _AUTH_NOT_ENABLED_MESSAGE:
+                    if not self._auth_not_enabled:
+                        LOG.warning(
+                            'Authentication is not enabled on etcd at %s: '
+                            'requests are sent without an auth token until '
+                            'it is',
+                            self.base_url,
+                        )
+                    self._auth_not_enabled = True
+                    return None
                 if not _is_auth_failure(ex):
                     raise
                 raise exceptions.AuthenticationFailedError(
                     ex.detail_text, *ex.args
                 ) from ex
+            self._auth_not_enabled = False
             self._token = result['token']
             return self._token
 
@@ -244,9 +274,10 @@ class Etcd3Client:
     ) -> dict[str, object]:
         """helper method for HTTP POST
 
-        If the client has credentials, the request carries an auth token.
-        When etcd rejects the token as invalid or expired, a new one is
-        requested and the request is sent once more.
+        If the client has credentials, the request carries an auth token,
+        unless authentication is not enabled on the server. When etcd
+        refuses the request because of the token, a new one is requested
+        and the request is sent once more.
 
         :param url:
         :param json: JSON request body

@@ -1,0 +1,17 @@
+---
+features:
+  - |
+    A client that is given a user name and password now works with an etcd
+    server that does not have authentication enabled: it logs a warning and
+    sends its requests without an auth token, as etcd's own client does,
+    rather than raising ``AuthenticationFailedError``. Once authentication is
+    enabled on the server, the client requests a token when etcd first
+    refuses a request for the lack of one and sends that request again. This
+    allows credentials to be rolled out to the clients before authentication
+    is enabled. Until it is, nothing checks the credentials.
+fixes:
+  - |
+    A request that etcd refuses because its JWT auth token was issued before
+    a user or role was changed (``revision of auth store is old``) is now
+    sent again with a new token. Previously every request of the client
+    failed until the token expired.

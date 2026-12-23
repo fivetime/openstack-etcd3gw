@@ -21,6 +21,7 @@ from etcd3gw import exceptions as exc
 from etcd3gw.tests import base
 from etcd3gw.types import Event
 from etcd3gw.utils import _TokenAuth
+from etcd3gw.watch import _token_needed
 from etcd3gw.watch import _token_rejected
 from etcd3gw.watch import Watcher
 
@@ -398,6 +399,10 @@ _NO_PASSWORD_USER = (
 )
 
 
+_USER_EMPTY = 'etcdserver: user name is empty'
+_OLD_REVISION = 'etcdserver: revision of auth store is old'
+
+
 def _grpc_error(code, message, gateway_v1=False):
     """An error body as etcd's gRPC gateway sends it"""
     body = {'code': code, 'message': message}
@@ -575,11 +580,153 @@ class TestEtcd3GatewayAuth(_AuthTestCase):
                 self.assertEqual(json.dumps(body), e.detail_text)
                 self.assertEqual('Bad Request', str(e))
 
-    def test_auth_not_enabled(self):
-        body = _grpc_error(9, _AUTH_NOT_ENABLED)
-        client = self._authenticate(_response(400, body, 'Bad Request'))
-        e = self.assertRaises(exc.AuthenticationFailedError, client.status)
-        self.assertEqual(json.dumps(body), e.detail_text)
+    def _not_enabled(self):
+        return _response(400, _grpc_error(9, _AUTH_NOT_ENABLED), 'Bad Request')
+
+    def _refused(self, message, streamed=False):
+        body = _grpc_error(3, message)
+        if streamed:
+            # As /lease/keepalive and the other streaming calls send it
+            body = {'error': body}
+        return _response(400, body, 'Bad Request')
+
+    def test_auth_not_enabled_sends_no_token(self):
+        client = self._client()
+        mock_session = self._session(
+            client,
+            {
+                self.AUTH_URL: [self._not_enabled()],
+                self.STATUS_URL: [_response(), _response()],
+            },
+        )
+        with self.assertLogs('etcd3gw.client', 'WARNING') as logs:
+            client.status()
+            # Neither asked for a token nor warned about it again
+            client.status()
+        self.assertEqual(1, len(logs.records))
+        self.assertIn('not enabled', logs.output[0])
+        self.assertEqual(1, len(self._calls(mock_session, self.AUTH_URL)))
+        self.assertEqual(
+            [None, None],
+            [
+                _auth_token(c)
+                for c in self._calls(mock_session, self.STATUS_URL)
+            ],
+        )
+
+    def test_auth_enabled_after_the_first_request(self):
+        for streamed in (False, True):
+            with self.subTest(streamed=streamed):
+                client = self._client()
+                mock_session = self._session(
+                    client,
+                    {
+                        self.AUTH_URL: [
+                            self._not_enabled(),
+                            _response(body={'token': 'tok1'}),
+                        ],
+                        self.STATUS_URL: [
+                            _response(),
+                            self._refused(_USER_EMPTY, streamed),
+                            _response(body={'version': '3.6.5'}),
+                            _response(),
+                        ],
+                    },
+                )
+                client.status()
+                self.assertEqual({'version': '3.6.5'}, client.status())
+                client.status()
+                self.assertEqual(
+                    2, len(self._calls(mock_session, self.AUTH_URL))
+                )
+                self.assertEqual(
+                    [None, None, 'tok1', 'tok1'],
+                    [
+                        _auth_token(c)
+                        for c in self._calls(mock_session, self.STATUS_URL)
+                    ],
+                )
+                mock.patch.stopall()
+
+    def test_auth_still_not_enabled_after_a_refusal(self):
+        client = self._client()
+        mock_session = self._session(
+            client,
+            {
+                self.AUTH_URL: [self._not_enabled(), self._not_enabled()],
+                self.STATUS_URL: [self._refused(_USER_EMPTY)],
+            },
+        )
+        e = self.assertRaises(exc.Etcd3Exception, client.status)
+        self.assertNotIsInstance(e, exc.AuthenticationFailedError)
+        self.assertEqual(1, len(self._calls(mock_session, self.STATUS_URL)))
+
+    def test_missing_token_without_credentials_is_not_retried(self):
+        client = Etcd3Client(host="127.0.0.1", api_path='/v3/')
+        mock_session = self._session(
+            client, {self.STATUS_URL: [self._refused(_USER_EMPTY)]}
+        )
+        self.assertRaises(exc.Etcd3Exception, client.status)
+        self.assertEqual([], self._calls(mock_session, self.AUTH_URL))
+
+    def test_bad_credentials_once_auth_is_enabled(self):
+        client = self._client()
+        self._session(
+            client,
+            {
+                self.AUTH_URL: [
+                    self._not_enabled(),
+                    _response(
+                        400, _grpc_error(3, _AUTH_FAILED), 'Bad Request'
+                    ),
+                ],
+                self.STATUS_URL: [_response(), self._refused(_USER_EMPTY)],
+            },
+        )
+        client.status()
+        self.assertRaises(exc.AuthenticationFailedError, client.status)
+
+    def test_token_of_an_old_auth_revision_is_replaced(self):
+        client = self._client()
+        mock_session = self._session(
+            client,
+            {
+                self.AUTH_URL: [
+                    _response(body={'token': 'tok1'}),
+                    _response(body={'token': 'tok2'}),
+                ],
+                self.STATUS_URL: [
+                    self._refused(_OLD_REVISION),
+                    _response(body={'version': '3.6.5'}),
+                ],
+            },
+        )
+        self.assertEqual({'version': '3.6.5'}, client.status())
+        self.assertEqual(
+            ['tok1', 'tok2'],
+            [
+                _auth_token(c)
+                for c in self._calls(mock_session, self.STATUS_URL)
+            ],
+        )
+
+    def test_other_bad_request_is_not_retried(self):
+        client = self._client()
+        mock_session = self._session(
+            client,
+            {
+                self.AUTH_URL: [_response(body={'token': 'tok1'})],
+                self.STATUS_URL: [
+                    self._refused('etcdserver: key is not provided'),
+                    self._refused(_USER_EMPTY),
+                ],
+            },
+        )
+        self.assertRaises(exc.Etcd3Exception, client.status)
+        # Sent with a token, so the lack of one cannot be the reason
+        self.assertRaises(exc.Etcd3Exception, client.status)
+        self.assertEqual(1, len(self._calls(mock_session, self.AUTH_URL)))
+        self.assertEqual(2, len(self._calls(mock_session, self.STATUS_URL)))
 
     def test_password_for_no_password_user(self):
         body = _grpc_error(2, _NO_PASSWORD_USER)
@@ -754,6 +901,110 @@ class TestWatchAuth(_AuthTestCase):
                 for c in self._calls(mock_session, self.WATCH_URL)
             ],
         )
+
+    def _canceled(self, message):
+        return _stream(
+            {
+                'created': True,
+                'canceled': True,
+                'cancel_reason': 'rpc error: code = InvalidArgument desc = '
+                + message,
+            }
+        )
+
+    def test_watch_auth_not_enabled(self):
+        client = self._client()
+        mock_session = self._session(
+            client,
+            {
+                self.AUTH_URL: [
+                    _response(
+                        400, _grpc_error(9, _AUTH_NOT_ENABLED), 'Bad Request'
+                    )
+                ],
+                self.WATCH_URL: [_stream(_CREATED, _EVENT)],
+            },
+        )
+        _, event = self._watch(client)
+        self.assertEqual(b'bar', event['kv']['value'])
+        self.assertEqual(
+            [None],
+            [
+                _auth_token(c)
+                for c in self._calls(mock_session, self.WATCH_URL)
+            ],
+        )
+
+    def test_watch_auth_enabled_since(self):
+        client = self._client()
+        canceled = self._canceled(_USER_EMPTY)
+        mock_session = self._session(
+            client,
+            {
+                self.AUTH_URL: [
+                    _response(
+                        400, _grpc_error(9, _AUTH_NOT_ENABLED), 'Bad Request'
+                    ),
+                    _response(body={'token': 'tok1'}),
+                ],
+                self.WATCH_URL: [canceled, _stream(_CREATED, _EVENT)],
+            },
+        )
+        _, event = self._watch(client)
+        self.assertEqual(b'bar', event['kv']['value'])
+        canceled.close.assert_called_once_with()
+        self.assertEqual(
+            [None, 'tok1'],
+            [
+                _auth_token(c)
+                for c in self._calls(mock_session, self.WATCH_URL)
+            ],
+        )
+
+    def test_watch_token_of_an_old_auth_revision_is_replaced(self):
+        client = self._client()
+        canceled = self._canceled(_OLD_REVISION)
+        mock_session = self._session(
+            client,
+            {
+                self.AUTH_URL: [
+                    _response(body={'token': 'tok1'}),
+                    _response(body={'token': 'tok2'}),
+                ],
+                self.WATCH_URL: [canceled, _stream(_CREATED, _EVENT)],
+            },
+        )
+        _, event = self._watch(client)
+        self.assertEqual(b'bar', event['kv']['value'])
+        canceled.close.assert_called_once_with()
+        self.assertEqual(
+            ['tok1', 'tok2'],
+            [
+                _auth_token(c)
+                for c in self._calls(mock_session, self.WATCH_URL)
+            ],
+        )
+
+    def test_token_needed(self):
+        for message in (_USER_EMPTY, _OLD_REVISION):
+            chunk = json.dumps(
+                {
+                    'result': {
+                        'canceled': True,
+                        'cancel_reason': 'rpc error: code = InvalidArgument '
+                        'desc = ' + message,
+                    }
+                }
+            ).encode()
+            self.assertEqual(message, _token_needed(chunk))
+        for chunk in (
+            b'not json',
+            b'{"result": null}',
+            json.dumps({'result': _CREATED}).encode(),
+            json.dumps({'result': _REJECTED}).encode(),
+            b'{"result": {"canceled": true, "cancel_reason": 7}}',
+        ):
+            self.assertIsNone(_token_needed(chunk), repr(chunk))
 
     def test_watch_rejected_token_is_retried_only_once(self):
         client = self._client()
