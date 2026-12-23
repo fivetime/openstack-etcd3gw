@@ -527,6 +527,60 @@ class TestEtcd3GatewayAuth(_AuthTestCase):
                 mock_session.post.assert_not_called()
                 mock.patch.stopall()
 
+    def test_reauthenticate(self):
+        client = self._client()
+        mock_session = self._session(
+            client,
+            {
+                self.AUTH_URL: [
+                    _response(body={'token': f'tok{i}'}) for i in (1, 2, 3)
+                ],
+                self.STATUS_URL: [_response(), _response()],
+            },
+        )
+        self.assertIsNone(client.auth_token)
+        client.status()
+        used = client.auth_token
+        self.assertEqual('tok1', used)
+        client.reauthenticate(used)
+        self.assertEqual('tok2', client.auth_token)
+        # Another caller that used the same token: already replaced
+        client.reauthenticate(used)
+        self.assertEqual('tok2', client.auth_token)
+        client.reauthenticate()
+        self.assertEqual('tok3', client.auth_token)
+        client.status()
+        self.assertEqual(3, len(self._calls(mock_session, self.AUTH_URL)))
+        self.assertEqual(
+            ['tok1', 'tok3'],
+            [
+                _auth_token(c)
+                for c in self._calls(mock_session, self.STATUS_URL)
+            ],
+        )
+
+    def test_reauthenticate_without_credentials(self):
+        client = Etcd3Client(host="127.0.0.1", api_path='/v3/')
+        mock_session = self._session(client, {})
+        client.reauthenticate()
+        self.assertIsNone(client.auth_token)
+        mock_session.post.assert_not_called()
+
+    def test_reauthenticate_auth_not_enabled(self):
+        client = self._client()
+        mock_session = self._session(
+            client,
+            {
+                self.AUTH_URL: [self._not_enabled(), self._not_enabled()],
+                self.STATUS_URL: [_response(), _response()],
+            },
+        )
+        client.status()
+        client.reauthenticate()
+        self.assertIsNone(client.auth_token)
+        client.status()
+        self.assertEqual(2, len(self._calls(mock_session, self.AUTH_URL)))
+
     def test_token_auth_sets_header(self):
         request = mock.Mock()
         request.headers = {}

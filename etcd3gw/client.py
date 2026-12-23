@@ -288,6 +288,38 @@ class Etcd3Client:
             self._token = result['token']
             return self._token
 
+    @property
+    def auth_token(self) -> str | None:
+        """The auth token requests are sent with at the moment, if any
+
+        None for a client without credentials, before its first request,
+        and while authentication is not enabled on the server.
+        """
+        return self._token
+
+    def reauthenticate(self, token: str | None = None) -> None:
+        """Replace the auth token with a new one
+
+        The client replaces a token itself when etcd refuses a request
+        because of it. This is for the callers that can tell from a
+        response that was not an error that the token it was sent with is
+        no longer good.
+
+        Does nothing for a client without credentials. If authentication
+        is not enabled on the server there is no token to get, and
+        requests go on without one.
+
+        :param token: the token to replace, as ``auth_token`` gave it
+            before the request. If it has been replaced since, for example
+            by another thread, no new token is requested. By default the
+            current token is replaced.
+        """
+        if self._username is None:
+            return
+        if token is None:
+            token = self._token
+        self._get_token(rejected_token=token, refused=True)
+
     # TODO(stephenfin): Use Mapping[str, JSONValue] | None with closed request
     # TypedDicts and remove the cast below once
     # https://github.com/python/mypy/issues/22512 is fixed.

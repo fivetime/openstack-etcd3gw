@@ -1,0 +1,7 @@
+---
+features:
+  - |
+    ``Etcd3Client`` has a new ``reauthenticate()`` method, which replaces the
+    auth token with a new one, and a read-only ``auth_token`` property. The
+    client already replaces a token that etcd refuses; these are for callers
+    that learn in another way that a token is no longer good.
