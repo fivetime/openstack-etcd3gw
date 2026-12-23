@@ -14,8 +14,8 @@ import base64
 import json
 import os
 import queue
-import tempfile
 import requests.exceptions
+import tempfile
 from unittest import mock
 
 from etcd3gw.client import Etcd3Client
@@ -514,7 +514,7 @@ class TestEtcd3GatewayAuth(_AuthTestCase):
     def test_password_file_cannot_be_read(self):
         missing = self._password_file(b'')
         os.unlink(missing)
-        self.addCleanup(open(missing, 'wb').close)
+        self.addCleanup(lambda: open(missing, 'wb').close())
         not_text = self._password_file(b'\xff\xfe')
         for path in (missing, not_text):
             with self.subTest(path=path):
