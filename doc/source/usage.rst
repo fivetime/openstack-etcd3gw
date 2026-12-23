@@ -48,6 +48,13 @@ If etcd has authentication enabled, pass a user name and password::
     client = Etcd3Client(host='localhost', port=2379,
                          username='alice', password='secret')
 
+The password can be kept in a file instead, which is read each time the
+client requests a token::
+
+    client = Etcd3Client(host='localhost', port=2379,
+                         username='alice',
+                         password_file='/etc/myapp/etcd-password')
+
 The client requests an auth token before its first request and requests a
 new one when etcd rejects the token as invalid or expired. A watch that is
 already running keeps working after its token expires.

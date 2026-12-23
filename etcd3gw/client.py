@@ -94,6 +94,7 @@ class Etcd3Client:
         session: requests.Session | None = None,
         username: str | None = None,
         password: str | None = None,
+        password_file: str | None = None,
     ) -> None:
         """Construct an client to talk to etcd3's grpc-gateway's /v3 HTTP API
 
@@ -109,9 +110,21 @@ class Etcd3Client:
                         If not provided new session will be created
         :param username: user name for etcd authentication
         :param password: password for etcd authentication
+        :param password_file: file holding the password, in place of
+                              ``password``. It is read each time a token
+                              is requested, so the password can be changed
+                              without restarting the process. A trailing
+                              newline is not part of the password.
         """
-        if (username is None) != (password is None):
-            raise ValueError('username and password must be given together')
+        if password is not None and password_file is not None:
+            raise ValueError(
+                'password and password_file cannot be given together'
+            )
+        if (username is None) != (password is None and password_file is None):
+            raise ValueError(
+                'username and password, or password_file, must be given '
+                'together'
+            )
 
         self.host = host
         self.port = port
@@ -131,6 +144,7 @@ class Etcd3Client:
 
         self._username = username
         self._password = password
+        self._password_file = password_file
         self._token: str | None = None
         # Whether etcd has told us that authentication is not enabled
         self._auth_not_enabled = False
@@ -200,6 +214,18 @@ class Etcd3Client:
         """
         return self.base_url + self.api_path + path.lstrip("/")
 
+    def _read_password(self) -> str | None:
+        if self._password_file is None:
+            return self._password
+        try:
+            with open(self._password_file, encoding='utf-8') as f:
+                password = f.read()
+        except (OSError, ValueError) as ex:
+            raise exceptions.AuthenticationFailedError(
+                f'Cannot read the password file {self._password_file}: {ex}'
+            ) from ex
+        return password.removesuffix('\n').removesuffix('\r')
+
     def _get_token(
         self, rejected_token: str | None = None, *, refused: bool = False
     ) -> str | None:
@@ -233,11 +259,12 @@ class Etcd3Client:
             if self._auth_not_enabled and not refused:
                 return None
             self._token = None
+            password = self._read_password()
             try:
                 response = _post(
                     self.session,
                     self.get_url('/auth/authenticate'),
-                    json={'name': self._username, 'password': self._password},
+                    json={'name': self._username, 'password': password},
                     timeout=self.timeout,
                 )
                 result = cast(AuthenticateResponse, response.json())
@@ -953,6 +980,7 @@ def client(
     session: requests.Session | None = None,
     username: str | None = None,
     password: str | None = None,
+    password_file: str | None = None,
 ) -> Etcd3Client:
     """Return an instance of an Etcd3Client."""
     return Etcd3Client(
@@ -967,4 +995,5 @@ def client(
         session=session,
         username=username,
         password=password,
+        password_file=password_file,
     )

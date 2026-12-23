@@ -12,7 +12,9 @@
 
 import base64
 import json
+import os
 import queue
+import tempfile
 import requests.exceptions
 from unittest import mock
 
@@ -450,6 +452,80 @@ class TestEtcd3GatewayAuth(_AuthTestCase):
     def test_username_without_password(self):
         self.assertRaises(ValueError, Etcd3Client, username='alice')
         self.assertRaises(ValueError, Etcd3Client, password='secret')
+
+    def _password_file(self, content):
+        fd, path = tempfile.mkstemp()
+        self.addCleanup(os.unlink, path)
+        with os.fdopen(fd, 'wb') as f:
+            f.write(content)
+        return path
+
+    def _file_client(self, path):
+        return Etcd3Client(
+            host="127.0.0.1",
+            api_path='/v3/',
+            username='alice',
+            password_file=path,
+        )
+
+    def test_password_and_password_file(self):
+        self.assertRaises(
+            ValueError,
+            Etcd3Client,
+            username='alice',
+            password='secret',
+            password_file='/nonexistent',
+        )
+        self.assertRaises(ValueError, Etcd3Client, password_file='/x')
+
+    def test_password_file_is_read_for_each_token(self):
+        path = self._password_file(b'first\n')
+        client = self._file_client(path)
+        mock_session = self._session(
+            client,
+            {
+                self.AUTH_URL: [
+                    _response(body={'token': 'tok1'}),
+                    _response(body={'token': 'tok2'}),
+                ],
+                self.STATUS_URL: [
+                    _response(),
+                    _response(401, {'code': 16}, 'Unauthorized'),
+                    _response(),
+                ],
+            },
+        )
+        client.status()
+        with open(path, 'wb') as f:
+            # Only one line end is dropped; the spaces belong to it
+            f.write(' s\u00e9cond \r\n'.encode())
+        client.status()
+        self.assertEqual(
+            [
+                {'name': 'alice', 'password': 'first'},
+                {'name': 'alice', 'password': ' s\u00e9cond '},
+            ],
+            [
+                c.kwargs['json']
+                for c in self._calls(mock_session, self.AUTH_URL)
+            ],
+        )
+
+    def test_password_file_cannot_be_read(self):
+        missing = self._password_file(b'')
+        os.unlink(missing)
+        self.addCleanup(open(missing, 'wb').close)
+        not_text = self._password_file(b'\xff\xfe')
+        for path in (missing, not_text):
+            with self.subTest(path=path):
+                client = self._file_client(path)
+                mock_session = self._session(client, {})
+                e = self.assertRaises(
+                    exc.AuthenticationFailedError, client.status
+                )
+                self.assertIn(path, e.detail_text)
+                mock_session.post.assert_not_called()
+                mock.patch.stopall()
 
     def test_token_auth_sets_header(self):
         request = mock.Mock()
